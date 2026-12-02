@@ -1,4 +1,4 @@
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 # The wire protocol version this SDK speaks; see docs/protocol.md.
 PROTOCOL = 1

@@ -248,6 +248,9 @@ class Runner:
         # Next to the checkout, so a retry on the same machine keeps them.
         self.inputs_dir = root.parent / f"{root.name}-inputs"
         self.output_dir = root.parent / f"{root.name}-output"
+        # The dry run's own $AIRON_OUTPUT: uploaded to the job's dry/ folder after each pass, so
+        # what it printed or wrote can be read even when it failed.
+        self.dry_dir = root.parent / f"{root.name}-dry-output"
 
     @property
     def kind(self) -> str:
@@ -362,7 +365,9 @@ class Runner:
             env["AIRON_DATA"] = str(self.inputs_dir / "data")
         if sources.get("models"):
             env["AIRON_MODELS"] = str(self.inputs_dir / "models")
-        if self.kind == "run":
+        if stage == "dry":
+            env["AIRON_OUTPUT"] = str(self.dry_dir)
+        elif self.kind == "run":
             env["AIRON_OUTPUT"] = str(self.output_dir)
         # The checkout's environment, when Airon set it up from the lock file.
         if stage not in ("clone", "setup") and self.source:
@@ -416,7 +421,22 @@ class Runner:
         for pump in pumps:
             pump.join(timeout=5)
         self.child = None
+        if stage == "dry":
+            self._keep_dry()
         return code
+
+    def _keep_dry(self) -> None:
+        """Upload what the dry run left in its $AIRON_OUTPUT to the job's dry/ folder, before its
+        result is reported. A failed upload is said, never fails the stage."""
+        if not self.dry_dir.is_dir() or self.stopping.is_set():
+            return
+        try:
+            sent = _io.upload_outputs(self.client, self.dry_dir, self._emit, prefix="dry/")
+        except _io.TransferFailed as exc:
+            self.say(f"airon: dry: its files could not be uploaded: {exc}")
+            return
+        if sent["files"]:
+            self.say(f"airon: dry: {sent['files']} file(s) uploaded to the job's dry/ folder")
 
     # -- stages --
 
@@ -509,6 +529,8 @@ class Runner:
         inputs = (self.spec.get("inputs") or {}).get(stage) or []
         self.report(stage, "running", fingerprint=fingerprint(command, self.root, inputs))
         if stage == "dry":
+            shutil.rmtree(self.dry_dir, ignore_errors=True)  # a retry starts it empty
+            self.dry_dir.mkdir(parents=True, exist_ok=True)
             if self.kind == "run":  # a short pass of the work; no checkpoint, no resume
                 return self._ended(stage, self.execute(stage, command))
             return self._dry(command)

@@ -103,8 +103,8 @@ def fetch_inputs(client: Client, folder: Path, say: Say) -> dict[str, Any]:
     return {"files": count, "bytes": total}
 
 
-def _upload_one(client: Client, folder: Path, file: Path) -> int:
-    relative = file.relative_to(folder).as_posix()
+def _upload_one(client: Client, folder: Path, file: Path, prefix: str = "") -> int:
+    relative = prefix + file.relative_to(folder).as_posix()
     size = file.stat().st_size
     last: Exception | None = None
     for attempt in range(RETRIES):
@@ -149,8 +149,9 @@ def _upload_one(client: Client, folder: Path, file: Path) -> int:
     raise TransferFailed(f"could not upload {relative}: {last}")
 
 
-def upload_outputs(client: Client, folder: Path, say: Say) -> dict[str, Any]:
-    """Upload every file under `folder`, several at a time. Returns how many and how big."""
+def upload_outputs(client: Client, folder: Path, say: Say, prefix: str = "") -> dict[str, Any]:
+    """Upload every file under `folder`, several at a time, each at `prefix` + its path inside.
+    Returns how many and how big."""
     files = sorted(p for p in folder.rglob("*") if p.is_file() and not p.is_symlink())
     if not files:
         return {"files": 0, "bytes": 0}
@@ -161,7 +162,7 @@ def upload_outputs(client: Client, folder: Path, say: Say) -> dict[str, Any]:
 
     def one(file: Path) -> None:
         nonlocal total, done
-        size = _upload_one(client, folder, file)
+        size = _upload_one(client, folder, file, prefix)
         with lock:
             total += size
             done += 1

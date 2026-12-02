@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.6.2] - 2026-12-02
+
+### Added
+
+- The dry run has its own `$AIRON_OUTPUT`. What it writes there is uploaded to the job's `dry/`
+  folder after each pass, also when the pass fails, and never mixes with a run job's results.
+- `airon stop JOB --reason "..."`: the reason is kept with the job, with who stopped it.
+
 ## [0.6.1] - 2026-11-21
 
 ### Fixed

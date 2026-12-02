@@ -141,7 +141,7 @@ def test_a_run_job_gets_its_inputs_and_its_results_are_uploaded(
     made = make(
         airon,
         root,
-        {"dry": 'test -d "$AIRON_OUTPUT" || true', "run": script},
+        {"dry": 'echo checked > "$AIRON_OUTPUT/silence.txt"', "run": script},
         type="run",
         sources={"data": "set", "models": ["DY-40"]},
     )
@@ -162,7 +162,12 @@ def test_a_run_job_gets_its_inputs_and_its_results_are_uploaded(
         ("merge", "skipped"),
         ("finish", "passed"),
     ]
-    assert airon.stored == {"text/b.txt": b"b" * 3000, "top.txt": b"hi\n"}
+    # The dry run's files go to its own dry/ folder, never among the results.
+    assert airon.stored == {
+        "dry/silence.txt": b"checked\n",
+        "text/b.txt": b"b" * 3000,
+        "top.txt": b"hi\n",
+    }
     ran = next(body for stage, state, body in airon.stages if (stage, state) == ("run", "passed"))
     assert ran["detail"]["outputs"] == {"files": 2, "bytes": 3003}
     bars = [line["text"] for line in airon.lines if line["text"].startswith("::airon progress")]
@@ -258,3 +263,12 @@ def test_init_writes_a_run_template(tmp_path: Path) -> None:
     assert "type: run" in text and "experiment: DY-44" in text
     assert "run: uv run python job.py" in text and "$AIRON_OUTPUT" in text
     assert "metrics:" not in text  # a run job is not judged by a metric
+
+
+def test_a_failed_dry_run_still_leaves_its_files(airon: Airon, tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    made = make(airon, root, {"dry": 'echo "utmos: off" > "$AIRON_OUTPUT/why.txt"; exit 2'})
+    assert made.run() == 1
+    assert ("dry", "failed") in airon.states()
+    assert airon.stored == {"dry/why.txt": b"utmos: off\n"}

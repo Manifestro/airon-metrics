@@ -572,6 +572,9 @@ def _print_job(job: dict[str, Any]) -> None:
     print(f"{job['job']}  {job['status']}  ({job['mode']}, commit {job.get('commit') or '-'})")
     if job.get("waiting_for"):
         print(f"  waiting: {job['waiting_for']}")
+    if stopped := job.get("stopped"):
+        why = f": {stopped['reason']}" if stopped.get("reason") else ""
+        print(f"  stopped by {stopped.get('by')} ({stopped.get('via')}, {stopped.get('at')}){why}")
     for attempt in job.get("attempts") or []:
         dirty = " dirty" if attempt.get("dirty") else ""
         where = attempt.get("host") or "-"
@@ -685,7 +688,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
     if pair is None:
         return EXIT_USAGE
     client, _ = pair
-    result = client.request("POST", f"/v1/jobs/{args.job}/stop", {})
+    body = {"reason": args.reason} if args.reason else {}
+    result = client.request("POST", f"/v1/jobs/{args.job}/stop", body)
     if not result.ok:
         print(f"airon: {_job._plain(result)}", file=sys.stderr)
         return EXIT_FAILED
@@ -773,6 +777,7 @@ def build_parser() -> argparse.ArgumentParser:
     status.set_defaults(func=cmd_status)
     stop = commands.add_parser("stop", help="stop a job")
     stop.add_argument("job")
+    stop.add_argument("--reason", help="why, kept with the job and shown by `airon status`")
     stop.set_defaults(func=cmd_stop)
     return parser
 
