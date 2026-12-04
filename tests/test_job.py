@@ -182,6 +182,17 @@ def test_stop_from_airon_kills_the_whole_process_group(jobs: JobServer, tmp_path
     assert ("train", "killed") in jobs.states()
 
 
+def test_a_signal_on_the_machine_is_reported_as_the_reason(jobs: JobServer, tmp_path: Path) -> None:
+    import os
+    import signal
+
+    # systemd restarting the agent (needrestart after an upgrade) sends it SIGTERM: say so.
+    threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    runner(jobs, tmp_path, {"train": "sleep 30 & wait"}).run()
+    killed = [body for stage, state, body in jobs.stages if state == "killed"]
+    assert killed[0]["reason"] == "interrupted on this machine (SIGTERM)"
+
+
 def test_heartbeat_describes_the_machine(jobs: JobServer, tmp_path: Path) -> None:
     runner(jobs, tmp_path, {"train": "sleep 0.5"}).run()
     beat = jobs.beats[0]

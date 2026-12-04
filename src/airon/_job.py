@@ -240,6 +240,7 @@ class Runner:
         self.ship = LogShipper(client)
         self.child: subprocess.Popen[bytes] | None = None
         self.stopping = threading.Event()
+        self.stop_why = ""
         self.stage: str | None = None
         self._beat = threading.Thread(target=self._heartbeat, name="airon-job-beat", daemon=True)
         self._done = threading.Event()
@@ -323,6 +324,7 @@ class Runner:
     def stop(self, why: str) -> None:
         if self.stopping.is_set():
             return
+        self.stop_why = why
         self.stopping.set()
         self.say(f"airon: stopping ({why})")
         child = self.child
@@ -444,7 +446,12 @@ class Runner:
         self.ship.start()
         self._beat.start()
         previous = {
-            sig: signal.signal(sig, lambda *_: self.stop("interrupted on this machine"))
+            sig: signal.signal(
+                sig,
+                lambda signum, _: self.stop(
+                    f"interrupted on this machine ({signal.Signals(signum).name})"
+                ),
+            )
             for sig in (signal.SIGINT, signal.SIGTERM)
         }
         try:
@@ -570,7 +577,8 @@ class Runner:
 
     def _ended(self, stage: str, code: int, reason: str | None = None) -> bool:
         if self.stopping.is_set():
-            self.report(stage, "killed", exit_code=code, reason="stopped")
+            # Why it stopped, so a stop nobody asked for in Airon can be traced.
+            self.report(stage, "killed", exit_code=code, reason=self.stop_why or "stopped")
             return False
         if code != 0:
             why = reason or _exit_reason(code)
