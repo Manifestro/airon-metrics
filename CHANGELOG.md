@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.6.3] - 2026-12-04
+
+### Changed
+- A job stopped on its machine, not from Airon, reports why: `interrupted on this machine
+  (SIGTERM)` instead of a bare `stopped`, so a stop nobody asked for can be traced.
+
 ## [0.6.2] - 2026-12-02
 
 ### Added
