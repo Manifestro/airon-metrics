@@ -12,6 +12,7 @@ import platform
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from functools import partial
 from pathlib import Path
@@ -683,6 +684,29 @@ def cmd_status(args: argparse.Namespace) -> int:
             return EXIT_FAILED
 
 
+def cmd_logs(args: argparse.Namespace) -> int:
+    pair = _connection_client()
+    if pair is None:
+        return EXIT_USAGE
+    client, _ = pair
+    asked = {
+        "lines": args.lines,
+        "grep": args.grep,
+        "stage": args.stage,
+        "attempt": args.attempt,
+    }
+    query = urllib.parse.urlencode({k: v for k, v in asked.items() if v is not None})
+    result = client.request("GET", f"/v1/jobs/{args.job}/logs?{query}")
+    if not result.ok:
+        print(f"airon: {_job._plain(result)}", file=sys.stderr)
+        return EXIT_FAILED
+    for line in (result.data or {}).get("lines") or []:
+        print(line)
+    if (result.data or {}).get("more"):
+        print("airon: older lines match too: ask for more with -n (at most 500)", file=sys.stderr)
+    return EXIT_OK
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     pair = _connection_client()
     if pair is None:
@@ -775,6 +799,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status.add_argument("--every", type=float, default=10.0, help=argparse.SUPPRESS)
     status.set_defaults(func=cmd_status)
+    logs = commands.add_parser(
+        "logs", help="the last console lines of a job, or of a shard: DY-40/2.0"
+    )
+    logs.add_argument("job")
+    logs.add_argument("-n", "--lines", type=int, default=50, help="how many (50, at most 500)")
+    logs.add_argument("--grep", help="only lines matching this expression, any case: 'error|eval'")
+    logs.add_argument("--stage", help="only one stage's: setup, dry, train, run...")
+    logs.add_argument("--attempt", type=int, help="an earlier attempt")
+    logs.set_defaults(func=cmd_logs)
     stop = commands.add_parser("stop", help="stop a job")
     stop.add_argument("job")
     stop.add_argument("--reason", help="why, kept with the job and shown by `airon status`")

@@ -155,6 +155,14 @@ airon launch                  # billable from here
 airon status DY-40 --watch    # a line per change; exits 0 done, 1 failed, 130 stopped
 ```
 
+Read what it printed from anywhere:
+
+```bash
+airon logs DY-40                          # the last 50 lines
+airon logs DY-40/2 --stage dry -n 200     # one stage
+airon logs DY-40/2.0 --grep "error|nan"   # a shard; matching lines, any case
+```
+
 When a stage fails, the machine is kept for a while (`on_fail.hold`) with everything it set up.
 Fix the code, push, and `airon retry DY-40`: the same machine fetches the commit and goes on from
 the failed stage. Once the machine is gone, `airon retry` rents a new one.

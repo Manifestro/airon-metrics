@@ -144,6 +144,7 @@ Arguments to `airon.init` beat environment variables, which beat the credentials
 | `airon run [file] [--from STAGE]` | Run `airon.yaml` here, stage by stage, reporting every stage to Airon ([jobs](docs/usage.md#jobs-aironyaml-and-airon-run)) |
 | `airon launch [file]` | Run `airon.yaml` on a machine Airon rents (billable); the commit must be pushed. The machine is switched off when the job is over |
 | `airon status DY-40[/2]` | Show a job: every attempt and stage, and why it failed |
+| `airon logs DY-40[/2]` | The job's last console lines; `-n 200`, `--stage dry`, `--grep "error\|nan"`, `--attempt 1` |
 | `airon retry DY-40[/2]` | Run a failed job again from the failed stage with the pushed commit here; on the same machine while it is kept |
 | `airon stop DY-40[/2]` | Stop a job; the machine running it hears it within 30 seconds |
 

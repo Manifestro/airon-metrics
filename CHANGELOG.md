@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.6.5] - 2026-12-28
+
+### Added
+
+- `airon logs DY-40/2`: the last console lines of a job, with `-n`, `--stage`, `--grep` and
+  `--attempt`; a shard is `DY-40/2.0`.
+
 ## [0.6.4] - 2026-12-28
 
 ### Fixed

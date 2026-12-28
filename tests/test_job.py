@@ -27,6 +27,7 @@ class JobServer:
         self.dry = {"ok": True, "problems": [], "warnings": [], "checkpoint": None}
         self.commands: list[dict[str, Any]] = []
         self.job: dict[str, Any] = {}
+        self.asked: list[str] = []
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -34,6 +35,7 @@ class JobServer:
                 pass
 
             def do_GET(self) -> None:  # noqa: N802
+                server.asked.append(self.path)
                 job = server.job  # read once: a test may hand out a new view per request
                 raw = json.dumps(job).encode()
                 self.send_response(200 if job else 401)  # no job: the key was revoked
@@ -347,6 +349,25 @@ def test_status_watch_prints_changes_and_exits_with_the_result(
     assert "train running" in out and "train failed" in out
     assert "ssh (for emergencies): ssh ubuntu@203.0.113.7" in out
     assert "kept for a look until" in out
+
+
+def test_logs_prints_the_lines_asked_for(
+    jobs: JobServer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from airon import cli
+
+    jobs.job = {"attempt": 1, "lines": ["[dry] step 1", "[dry!] a & b"], "more": True}
+    monkeypatch.setenv("AIRON_URL", jobs.url)
+    monkeypatch.setenv("AIRON_API_KEY", "key")
+    asked = ["logs", "XP-01/2.0", "-n", "2", "--stage", "dry", "--grep", "step|a & b"]
+    assert cli.main(asked) == 0
+    said = capsys.readouterr()
+    assert said.out == "[dry] step 1\n[dry!] a & b\n"
+    assert "older lines" in said.err
+    assert jobs.asked[-1] == "/v1/jobs/XP-01/2.0/logs?lines=2&grep=step%7Ca+%26+b&stage=dry"
+
+    jobs.job = {}
+    assert cli.main(["logs", "XP-01/2"]) == 1
 
 
 def test_agent_waits_on_a_failure_and_goes_on_with_a_retry(
