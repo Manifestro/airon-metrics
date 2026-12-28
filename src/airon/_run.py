@@ -40,7 +40,8 @@ class _Section(MutableMapping):  # type: ignore[type-arg]
         del self._data[key]
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._data)
+        keys: Iterator[str] = iter(self._data)
+        return keys
 
     def __len__(self) -> int:
         return len(self._data)
