@@ -140,7 +140,7 @@ Arguments to `airon.init` beat environment variables, which beat the credentials
 | `airon sync` | Upload runs that were saved on disk |
 | `airon version` | Print the version |
 | `airon init [--experiment DY-40]` | Write a starting `airon.yaml` that explains every part of itself |
-| `airon check [file]` | Validate `airon.yaml` with the server without running anything |
+| `airon check [file]` | Validate `airon.yaml` with the server without running anything, and show the most it can cost |
 | `airon run [file] [--from STAGE]` | Run `airon.yaml` here, stage by stage, reporting every stage to Airon ([jobs](docs/usage.md#jobs-aironyaml-and-airon-run)) |
 | `airon launch [file]` | Run `airon.yaml` on a machine Airon rents (billable); the commit must be pushed. The machine is switched off when the job is over |
 | `airon status DY-40[/2]` | Show a job: every attempt and stage, and why it failed |

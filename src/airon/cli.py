@@ -338,6 +338,9 @@ def _print_report(report: dict[str, Any]) -> None:
         print(f"  error    {error}")
     for warning in report.get("warnings") or []:
         print(f"  warning  {warning}")
+    cost = report.get("estimate_usd")
+    if isinstance(cost, (int, float)):
+        print(f"  price    at most ${cost:,.2f} (every machine for its whole ttl)")
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -356,7 +359,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     experiment = report.get("experiment")
     print(f"{path}" + (f" for {experiment['code']} ({experiment['title']})" if experiment else ""))
     _print_report(report)
-    print("  ok, ready to run" if report.get("ok") else "  not ready, see above")
+    if not report.get("ok"):
+        print("  not ready, see above")
+    elif report.get("before_launch"):
+        print("  the file is ok; it cannot be launched yet, see 'Before the launch' above")
+    else:
+        print("  ok, ready to run")
     return EXIT_OK if report.get("ok") else EXIT_FAILED
 
 

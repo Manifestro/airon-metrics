@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.6.6] - 2026-12-28
+
+### Changed
+
+- `airon check` prints the most the launch can cost, and tells apart a file that is wrong from one
+  that is right but waits for something: an experiment still planned, a checkpoint still to come.
+
 ## [0.6.5] - 2026-12-28
 
 ### Added

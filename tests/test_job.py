@@ -351,6 +351,31 @@ def test_status_watch_prints_changes_and_exits_with_the_result(
     assert "kept for a look until" in out
 
 
+def test_check_prints_the_price_and_what_is_still_to_come(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from airon import cli
+
+    file = tmp_path / "airon.yaml"
+    file.write_text("run: true\n")
+    report: dict[str, Any] = {"ok": True, "errors": [], "warnings": [], "estimate_usd": 1234.5}
+
+    class Answers:
+        def request(self, *_: Any) -> Any:
+            return type("Result", (), {"ok": True, "data": report})()
+
+    monkeypatch.setattr(cli, "_connection_client", lambda **_: (Answers(), "http://x"))
+    assert cli.main(["check", str(file)]) == 0
+    said = capsys.readouterr().out
+    assert "at most $1,234.50" in said and "ok, ready to run" in said
+
+    report["before_launch"] = ["XP-01 is planned"]
+    report["warnings"] = ["Before the launch: XP-01 is planned"]
+    assert cli.main(["check", str(file)]) == 0
+    said = capsys.readouterr().out
+    assert "cannot be launched yet" in said and "ready to run" not in said
+
+
 def test_logs_prints_the_lines_asked_for(
     jobs: JobServer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
