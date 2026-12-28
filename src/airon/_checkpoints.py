@@ -8,8 +8,8 @@ Airon's storage through presigned URLs: the machine holds no storage credentials
 
 from __future__ import annotations
 
-import atexit
 import hashlib
+import http.client
 import os
 import queue
 import shutil
@@ -23,9 +23,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import _config, _log
-from ._transport import Client
+from ._transport import RETRY, Client, Result
 
 PART_RETRIES = 4
+# How long one file is tried again after its first failure: longer than a restart of Airon.
+PATIENCE = 10 * 60.0
 CHUNK = 8 * 1024 * 1024
 TAR_SUFFIX = ".airon.tar"
 
@@ -62,6 +64,7 @@ class Uploader:
         self._fallback = fallback
         # Set when the server says it keeps no checkpoints: no point asking again.
         self.disabled = False
+        self.moved = time.monotonic()
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._thread = threading.Thread(target=self._loop, name="airon-checkpoints", daemon=True)
         self._thread.start()
@@ -74,7 +77,6 @@ class Uploader:
         step: int | None,
         label: str | None,
         metrics: dict[str, Any],
-        kind: str = "checkpoint",
     ) -> bool:
         if self.disabled:
             return False
@@ -103,23 +105,27 @@ class Uploader:
                 "staging": staging,
                 "source": str(path),
                 "step": step,
-                "label": "output" if kind == "output" else label,
+                "label": label,
                 "metrics": metrics,
-                "kind": kind,
             }
         )
         return True
 
-    def wait(self, timeout: float | None = None) -> bool:
-        """Block until every submitted checkpoint is stored (or given up). True when done."""
-        done = threading.Event()
+    def wait(self, timeout: float | None = None, stall: float | None = None) -> bool:
+        """Block until every submitted checkpoint is stored (or given up). True when done; False
+        after `timeout` seconds, or when nothing moved for `stall` seconds."""
+        began = time.monotonic()
+        while self._queue.unfinished_tasks:
+            now = time.monotonic()
+            if timeout is not None and now - began > timeout:
+                return False
+            if stall is not None and now - max(self.moved, began) > stall:
+                return False
+            time.sleep(0.05)
+        return True
 
-        def drained() -> None:
-            self._queue.join()
-            done.set()
-
-        threading.Thread(target=drained, daemon=True).start()
-        return done.wait(timeout)
+    def _tick(self) -> None:
+        self.moved = time.monotonic()
 
     def _loop(self) -> None:
         while True:
@@ -142,43 +148,90 @@ class Uploader:
                 self._queue.task_done()
 
     def _upload(self, item: dict[str, Any]) -> None:
-        file: Path = item["file"]
-        size = file.stat().st_size
-        started = self._client.request(
-            "POST",
-            "/v1/job/checkpoint/start",
-            {"size": size, "step": item["step"], "filename": file.name, "kind": item.get("kind")},
-            timeout=120,
-        )
-        if not started.ok:
-            if started.status == 503:
-                self.disabled = True
-            raise RuntimeError(_plain(started.data, started.message))
-        plan = started.data or {}
-        part_size = int(plan.get("part_size") or size or 1)
-        etags = []
-        with file.open("rb") as handle:
-            for part in plan["parts"]:
-                handle.seek((int(part["number"]) - 1) * part_size)
-                body = handle.read(part_size)
-                etags.append({"number": part["number"], "etag": _put(part["url"], body)})
-        finished = self._client.request(
-            "POST",
-            "/v1/job/checkpoint/finish",
-            {
+        try:
+            stored = store(
+                self._client,
+                item["file"],
+                item["file"].name,
+                step=item["step"],
+                label=item["label"],
+                metrics=item["metrics"],
+                moved=self._tick,
+            )
+        except NoStorage:
+            self.disabled = True
+            raise
+        self._tick()
+        self.stored.append(stored)
+        _log.say(f"checkpoint stored: {stored.get('uri')}")
+
+
+class NotStored(RuntimeError):
+    """A file Airon did not take."""
+
+
+class NoStorage(NotStored):
+    """This server keeps no files: no point asking again."""
+
+
+def _asked(result: Result) -> dict[str, Any]:
+    """Airon's answer, or the error that says whether trying again makes sense."""
+    if result.ok:
+        return result.data or {}
+    why = _plain(result.data, result.message)
+    if result.status == 503 and "keeps no checkpoints" in why:
+        raise NoStorage(why)
+    if result.outcome != RETRY:
+        raise NotStored(why)
+    raise OSError(why)
+
+
+def store(
+    client: Client,
+    file: Path,
+    filename: str,
+    *,
+    kind: str | None = None,
+    step: int | None = None,
+    label: str | None = None,
+    metrics: dict[str, Any] | None = None,
+    moved: Callable[[], None] = lambda: None,
+) -> dict[str, Any]:
+    """Upload one file through the links Airon gives. A lost connection or a restarting server is
+    waited out for PATIENCE seconds; a refusal is final. Raises NotStored."""
+    size = file.stat().st_size
+    first: float | None = None
+    attempt = 0
+    while True:
+        try:
+            start = {"size": size, "step": step, "filename": filename, "kind": kind}
+            plan = _asked(client.request("POST", "/v1/job/checkpoint/start", start, timeout=120))
+            part_size = int(plan.get("part_size") or size or 1)
+            etags = []
+            with file.open("rb") as handle:
+                for part in plan["parts"]:
+                    handle.seek((int(part["number"]) - 1) * part_size)
+                    body = handle.read(part_size)
+                    etags.append({"number": part["number"], "etag": _put(part["url"], body)})
+                    moved()
+            finish = {
                 "key": plan["key"],
                 "upload_id": plan.get("upload_id"),
                 "parts": etags,
-                "step": item["step"],
-                "label": item["label"],
-                "metrics": item["metrics"],
-            },
-            timeout=300,
-        )
-        if not finished.ok:
-            raise RuntimeError(_plain(finished.data, finished.message))
-        self.stored.append(finished.data or {})
-        _log.say(f"checkpoint stored: {(finished.data or {}).get('uri')}")
+                "step": step,
+                "label": "output" if kind == "output" else label,
+                "metrics": metrics or {},
+            }
+            return _asked(client.request("POST", "/v1/job/checkpoint/finish", finish, timeout=300))
+        except FileNotFoundError:
+            raise
+        except OSError as exc:  # the network, S3, or an answer worth asking for again
+            now = time.monotonic()
+            first = now if first is None else first
+            if now - first >= PATIENCE:
+                raise NotStored(f"could not upload {filename}: {exc}") from None
+            time.sleep(min(30, 2**attempt))
+            attempt += 1
 
 
 def _staging_dir() -> str:
@@ -196,10 +249,10 @@ def _put(url: str, body: bytes) -> str:
         try:
             with urllib.request.urlopen(request, timeout=600) as response:
                 return str(response.headers.get("ETag", "")).strip()
-        except (urllib.error.URLError, OSError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             last = exc
             time.sleep(min(30, 2**attempt))
-    raise RuntimeError(f"could not upload a part: {last}")
+    raise OSError(f"could not upload a part: {last}")
 
 
 # --- reading -------------------------------------------------------------------------------------
@@ -252,9 +305,6 @@ def fetch(uri: str, say: Callable[[str], None] | None = None) -> str:
 
 # --- shards and their results ------------------------------------------------------------------
 
-_outputs: Uploader | None = None
-_outputs_lock = threading.Lock()
-
 
 def shard_info() -> tuple[int, int]:
     """(this machine's shard, how many shards), from the job; (0, 1) when the job is not split."""
@@ -273,32 +323,12 @@ def shard(items: Any) -> list[Any]:
     return list(items)[index::count]
 
 
-def output(path: str) -> bool:
-    """Store a result file or folder of this job in Airon's store, under the job's outputs, where
-    the merge stage and anyone with a key can read it; never deleted with old checkpoints. The
-    file is copied at once and uploaded in the background; the process waits for it before it
-    ends. Outside a job it does nothing and says so."""
-    global _outputs
-    client = job_client()
-    if client is None:
-        _log.warn_once("output-no-job", "airon.output() stores results only inside a job; ignored")
-        return False
-    with _outputs_lock:
-        if _outputs is None:
-            _outputs = Uploader(client, _config.env("AIRON_STAGE"))
-            atexit.register(_wait_for_outputs)
-        return _outputs.submit(path, None, None, {}, kind="output")
-
-
-def _wait_for_outputs() -> None:
-    if _outputs is not None:
-        _outputs.wait(float(_config.env("AIRON_CHECKPOINT_WAIT") or 3600))
-
-
 def outputs() -> list[dict[str, Any]]:
     """The results every shard of this job stored with `output()`: [{uri, name, shard, bytes}].
     Download one with `fetch(uri)`. Meant for the merge stage."""
-    _wait_for_outputs()
+    from . import _outbox
+
+    _outbox.wait()
     client = job_client()
     if client is None:
         raise RuntimeError("airon.outputs() works inside a job")

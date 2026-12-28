@@ -258,9 +258,9 @@ def test_shard_takes_this_machines_part(monkeypatch: pytest.MonkeyPatch) -> None
 def test_outputs_are_stored_and_listed_for_the_merge(
     storage: Storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from airon import _checkpoints
+    from airon import _outbox
 
-    monkeypatch.setattr(_checkpoints, "_outputs", None)
+    monkeypatch.setattr(_outbox, "_sender", None)
     result = tmp_path / "part-0.jsonl"
     result.write_text('{"text": "hello"}\n')
     assert airon.output(str(result)) is True

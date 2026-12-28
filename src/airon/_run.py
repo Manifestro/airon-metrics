@@ -344,9 +344,9 @@ class Run:
             self._finished = True
             if self._uploader is not None:
                 # A checkpoint that never reached storage is lost with the machine: wait for it.
-                limit = float(_config.env("AIRON_CHECKPOINT_WAIT") or 3600)
+                given = _config.env("AIRON_CHECKPOINT_WAIT")
                 _log.say("waiting for checkpoint uploads to finish")
-                if not self._uploader.wait(limit):
+                if not self._uploader.wait(float(given) if given else None, stall=3600):
                     _log.warn_once("ckpt-wait", "checkpoint uploads did not finish in time")
             _hooks.unregister(self)
             if self._sampler:
@@ -758,9 +758,9 @@ def shard_info() -> tuple[int, int]:
 def output(path: str) -> bool:
     """Store a result (file or folder) in Airon's store with this job's outputs: kept for good,
     readable by the merge stage (`outputs()`) and by anyone with a key (`fetch`)."""
-    from . import _checkpoints
+    from . import _outbox
 
-    return _checkpoints.output(path)
+    return _outbox.output(path)
 
 
 def outputs() -> list[dict[str, Any]]:

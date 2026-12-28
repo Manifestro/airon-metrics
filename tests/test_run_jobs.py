@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,11 @@ class Airon:
         self.stored: dict[str, bytes] = {}  # uploaded outputs, by relative path
         self.parts: dict[str, dict[int, bytes]] = {}
         self.downloads = 0
+        self.refused: set[str] = set()  # names Airon says no to
+        self.stumbles = 0  # this many uploads answer 502 first, as behind a restart
+        self.slow = 0.0  # seconds one upload takes
+        self.at_once = self.most_at_once = 0
+        self.lock = threading.Lock()
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -47,6 +54,12 @@ class Airon:
                 self._send(200, fake.inputs[self.path.removeprefix("/get/")])
 
             def do_PUT(self) -> None:  # noqa: N802  (an output's presigned part)
+                with fake.lock:
+                    fake.at_once += 1
+                    fake.most_at_once = max(fake.most_at_once, fake.at_once)
+                time.sleep(fake.slow)
+                with fake.lock:
+                    fake.at_once -= 1
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 key, _, number = self.path.removeprefix("/put/").partition("?part=")
                 fake.parts.setdefault(key, {})[int(number)] = body
@@ -74,6 +87,12 @@ class Airon:
                     }
                 elif self.path == "/v1/job/checkpoint/start":
                     key = body["filename"]
+                    with fake.lock:
+                        stumble = fake.stumbles > 0
+                        fake.stumbles -= stumble
+                    if stumble or key in fake.refused:
+                        self._send(502 if stumble else 422, b'{"error": "refused by the test"}')
+                        return
                     answer = {
                         "key": key,
                         "part_size": 1024,
@@ -272,3 +291,150 @@ def test_a_failed_dry_run_still_leaves_its_files(airon: Airon, tmp_path: Path) -
     assert made.run() == 1
     assert ("dry", "failed") in airon.states()
     assert airon.stored == {"dry/why.txt": b"utmos: off\n"}
+
+
+# --- airon.output() -------------------------------------------------------------------------------
+
+
+def work(root: Path, body: str) -> str:
+    """The job's own script, run by the Python that has this SDK."""
+    script = "import os\nfrom pathlib import Path\nimport airon\n" + body
+    (root / "work.py").write_text(script)
+    return f"{sys.executable} work.py"
+
+
+MANY = """
+for i in range(40):
+    Path(f"part-{i:02d}.txt").write_text(str(i))
+    assert airon.output(f"part-{i:02d}.txt")
+"""
+
+
+def outcome(fake: Airon, stage: str = "run") -> dict[str, Any]:
+    return [body for name, _, body in fake.stages if name == stage][-1]
+
+
+def test_results_go_several_at_once_and_are_counted(airon: Airon, tmp_path: Path) -> None:
+    airon.slow = 0.05
+    root = tmp_path / "repo"
+    root.mkdir()
+    command = work(root, MANY + 'Path(os.environ["AIRON_OUTPUT"], "log.txt").write_text("four")')
+    assert make(airon, root, {"run": command}, type="run").run() == 0
+    assert airon.stored["part-39.txt"] == b"39" and len(airon.stored) == 41
+    assert airon.most_at_once > 1
+    assert outcome(airon)["detail"]["outputs"] == {"files": 41, "bytes": 70 + 4}
+    bars = [x["text"] for x in airon.lines if "name=results" in x["text"]]
+    assert bars and "done=40 total=40" in bars[-1]
+
+
+@pytest.mark.parametrize("end", ["os._exit(0)", "os.environ['AIRON_CHECKPOINT_WAIT']='0.01'"])
+def test_what_the_process_left_is_uploaded_by_the_agent(
+    airon: Airon, tmp_path: Path, end: str
+) -> None:
+    """The process gave up on its uploads and ended well: a job was done with a quarter missing."""
+    airon.slow = 0.05
+    root = tmp_path / "repo"
+    root.mkdir()
+    assert make(airon, root, {"run": work(root, MANY + end)}, type="run").run() == 0
+    assert len(airon.stored) == 40
+    assert outcome(airon)["detail"]["outputs"]["files"] == 40
+
+
+def test_a_result_that_cannot_be_stored_fails_the_job(airon: Airon, tmp_path: Path) -> None:
+    airon.refused = {"part-07.txt"}
+    root = tmp_path / "repo"
+    root.mkdir()
+    assert make(airon, root, {"run": work(root, MANY)}, type="run").run() == 1
+    last = outcome(airon)
+    assert last["state"] == "failed" and ("finish", "passed") not in airon.states()
+    assert last["reason"].startswith("1 of 40 result files (airon.output) did not reach Airon")
+    assert "part-07.txt" in last["reason"] and "refused by the test" in last["reason"]
+    assert len(airon.stored) == 39  # the others are there
+
+
+def test_a_command_that_fails_keeps_its_reason_and_its_results(
+    airon: Airon, tmp_path: Path
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    command = work(root, MANY + "os._exit(3)")
+    assert make(airon, root, {"run": command}, type="run").run() == 1
+    assert outcome(airon)["exit_code"] == 3 and "result files" not in outcome(airon)["reason"]
+    assert len(airon.stored) == 40
+
+
+def test_a_restart_of_airon_loses_no_result(airon: Airon, tmp_path: Path) -> None:
+    airon.stumbles = 6
+    root = tmp_path / "repo"
+    root.mkdir()
+    assert make(airon, root, {"run": work(root, MANY)}, type="run").run() == 0
+    assert len(airon.stored) == 40
+
+
+def test_the_last_result_of_a_name_wins(airon: Airon, tmp_path: Path) -> None:
+    airon.slow = 0.02
+    root = tmp_path / "repo"
+    root.mkdir()
+    body = """
+for i in range(30):
+    Path("table.csv").write_text(f"version {i}")
+    airon.output("table.csv")
+"""
+    assert make(airon, root, {"run": work(root, body)}, type="run").run() == 0
+    assert airon.stored == {"table.csv": b"version 29"}
+    assert outcome(airon)["detail"]["outputs"]["files"] == 1
+
+
+def test_results_of_forked_workers_arrive(airon: Airon, tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    body = """
+Path("parent.txt").write_text("p")
+airon.output("parent.txt")
+for i in range(3):
+    if os.fork() == 0:
+        Path(f"child-{i}.txt").write_text("c")
+        airon.output(f"child-{i}.txt")
+        os._exit(0)
+for i in range(3):
+    os.wait()
+"""
+    assert make(airon, root, {"run": work(root, body)}, type="run").run() == 0
+    assert sorted(airon.stored) == ["child-0.txt", "child-1.txt", "child-2.txt", "parent.txt"]
+
+
+def test_a_result_the_disk_would_not_take_fails_the_job(airon: Airon, tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    body = """
+import shutil
+def full(*a, **k):
+    raise OSError(28, "No space left on device")
+shutil.copy2 = full
+Path("a.txt").write_text("a")
+assert airon.output("a.txt") is False
+"""
+    assert make(airon, root, {"run": work(root, body)}, type="run").run() == 1
+    assert "a.txt" in outcome(airon)["reason"] and "No space left" in outcome(airon)["reason"]
+
+
+def test_a_stalled_upload_ends_the_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from airon import _checkpoints, _outbox
+
+    hold = threading.Event()
+    monkeypatch.setattr(_checkpoints, "store", lambda *a, **k: hold.wait(20))
+    box = _outbox.Outbox(tmp_path / "box")
+    (tmp_path / "a").write_text("a")
+    sender = _outbox.Sender(Client("http://127.0.0.1:9", "k"), box)
+    sender.submit(box.add(tmp_path / "a"))
+    began = time.monotonic()
+    assert sender.drain(stall=0.3) is False and time.monotonic() - began < 5
+    assert len(box.left()) == 1  # still there for the agent
+    hold.set()
+
+
+def test_an_sdk_from_before_the_outbox_is_given_time(airon: Airon, tmp_path: Path) -> None:
+    made = make(airon, tmp_path, {}, type="run")
+    assert float(made.environment("run")["AIRON_CHECKPOINT_WAIT"]) >= 48 * 3600
+    made = make(airon, tmp_path, {}, type="run", env={"AIRON_CHECKPOINT_WAIT": "60"})
+    assert made.environment("run")["AIRON_CHECKPOINT_WAIT"] == "60"  # their choice stays

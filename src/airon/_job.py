@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import IO, Any, Callable
 
 from . import _io, _log
+from ._outbox import Outbox, deliver
 from ._system import GpuReader, HostReader
 from ._transport import Client, Result
 
@@ -252,6 +253,10 @@ class Runner:
         # The dry run's own $AIRON_OUTPUT: uploaded to the job's dry/ folder after each pass, so
         # what it printed or wrote can be read even when it failed.
         self.dry_dir = root.parent / f"{root.name}-dry-output"
+        # Results a command stores with airon.output() wait here until Airon has them; what is
+        # left after the command is uploaded by this agent (see _outbox.py).
+        self.outbox_dir = root.parent / f"{root.name}-outbox"
+        self.undelivered: str | None = None
 
     @property
     def kind(self) -> str:
@@ -371,6 +376,11 @@ class Runner:
             env["AIRON_OUTPUT"] = str(self.dry_dir)
         elif self.kind == "run":
             env["AIRON_OUTPUT"] = str(self.output_dir)
+        if stage not in ("clone", "setup"):
+            env["AIRON_OUTBOX"] = str(self.outbox_dir)
+            # An SDK from before the outbox gave up on its uploads after an hour and said nothing:
+            # let it wait as long as the machine may live.
+            env.setdefault("AIRON_CHECKPOINT_WAIT", str(48 * 3600))
         # The checkout's environment, when Airon set it up from the lock file.
         if stage not in ("clone", "setup") and self.source:
             env.update(_io.venv_env(self.root))
@@ -392,6 +402,9 @@ class Runner:
     ) -> int:
         """Runs one shell command of a stage and returns its exit code (negative: a signal)."""
         self.say(f"airon: {stage}: {shown or command}")
+        self.undelivered = None
+        shutil.rmtree(self.outbox_dir, ignore_errors=True)
+        outbox = None if stage in ("clone", "setup") else Outbox(self.outbox_dir)
         child = subprocess.Popen(
             ["bash", "-eo", "pipefail", "-c", command],
             cwd=cwd or self.root,
@@ -419,13 +432,43 @@ class Runner:
         ]
         for pump in pumps:
             pump.start()
-        code = child.wait()
-        for pump in pumps:
-            pump.join(timeout=5)
-        self.child = None
+        ended = threading.Event()
+        watch = threading.Thread(target=self._watch_outbox, args=(outbox, ended), daemon=True)
+        if outbox is not None:
+            watch.start()
+        try:
+            code = child.wait()
+            for pump in pumps:
+                pump.join(timeout=5)
+            self.child = None
+            if outbox is not None and not self.stopping.is_set():
+                missing = deliver(self.client, outbox, self._emit, self.stopping.is_set)
+                if missing and not self.stopping.is_set():
+                    self._emit(f"airon: {missing}")
+                    if code == 0:  # a command that failed by itself keeps its own reason
+                        self.undelivered, code = missing, 1
+        finally:
+            ended.set()
+            if outbox is not None:
+                watch.join(timeout=5)  # its last line belongs to this stage
         if stage == "dry":
             self._keep_dry()
         return code
+
+    def _watch_outbox(
+        self, outbox: Outbox | None, ended: threading.Event, every: float = 10.0
+    ) -> None:
+        """How many results are stored of those given so far, as a bar of the stage."""
+        said = (0, 0)
+        while outbox is not None:
+            last = ended.wait(every)
+            done = len(outbox.stored())
+            now = (done, done + len(outbox.left()))
+            if now != said:
+                said = now
+                self._emit(f"::airon progress name=results done={now[0]} total={now[1]} unit=files")
+            if last:
+                return
 
     def _keep_dry(self) -> None:
         """Upload what the dry run left in its $AIRON_OUTPUT to the job's dry/ folder, before its
@@ -572,6 +615,11 @@ class Runner:
             return self._ended("run", 1, f"the results could not be uploaded: {exc}")
         if self.stopping.is_set():
             return self._ended("run", 0)
+        # The results are both: what was left in the folder and what airon.output() stored.
+        for name, row in Outbox(self.outbox_dir).stored().items():
+            if not (self.output_dir / name).is_file():
+                sent["files"] += 1
+                sent["bytes"] += int(row.get("bytes") or 0)
         self.report("run", "passed", exit_code=0, detail={"outputs": sent})
         return True
 
@@ -581,8 +629,8 @@ class Runner:
             self.report(stage, "killed", exit_code=code, reason=self.stop_why or "stopped")
             return False
         if code != 0:
-            why = reason or _exit_reason(code)
-            if self.ship.last_error and self.ship.last_error not in why:
+            why = self.undelivered or reason or _exit_reason(code)
+            if not self.undelivered and self.ship.last_error and self.ship.last_error not in why:
                 why = f"{why}; {self.ship.last_error}"
             self.say(f"airon: {stage} failed: {why}")
             self.report(stage, "failed", exit_code=code, reason=why)

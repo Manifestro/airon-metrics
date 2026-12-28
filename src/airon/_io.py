@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 
-from ._checkpoints import _put
+from ._checkpoints import NotStored, store
 from ._transport import Client
 
 WORKERS = 8
@@ -106,47 +106,11 @@ def fetch_inputs(client: Client, folder: Path, say: Say) -> dict[str, Any]:
 def _upload_one(client: Client, folder: Path, file: Path, prefix: str = "") -> int:
     relative = prefix + file.relative_to(folder).as_posix()
     size = file.stat().st_size
-    last: Exception | None = None
-    for attempt in range(RETRIES):
-        try:
-            started = client.request(
-                "POST",
-                "/v1/job/checkpoint/start",
-                {"size": size, "step": 0, "filename": relative, "kind": "output"},
-                timeout=120,
-            )
-            if not started.ok:
-                raise TransferFailed(f"Airon refused the upload of {relative}: {started.message}")
-            plan = started.data or {}
-            part_size = int(plan.get("part_size") or size or 1)
-            etags = []
-            with file.open("rb") as handle:
-                for part in plan["parts"]:
-                    handle.seek((int(part["number"]) - 1) * part_size)
-                    body = handle.read(part_size)
-                    etags.append({"number": part["number"], "etag": _put(part["url"], body)})
-            finished = client.request(
-                "POST",
-                "/v1/job/checkpoint/finish",
-                {
-                    "key": plan["key"],
-                    "upload_id": plan.get("upload_id"),
-                    "parts": etags,
-                    "step": 0,
-                    "label": "output",
-                    "metrics": {},
-                },
-                timeout=300,
-            )
-            if not finished.ok:
-                raise TransferFailed(f"Airon did not record {relative}: {finished.message}")
-            return size
-        except TransferFailed as exc:
-            last = exc
-        except (urllib.error.URLError, OSError) as exc:
-            last = exc
-        time.sleep(min(30, 2**attempt))
-    raise TransferFailed(f"could not upload {relative}: {last}")
+    try:
+        store(client, file, relative, kind="output", step=0)
+    except (NotStored, OSError) as exc:
+        raise TransferFailed(f"could not upload {relative}: {exc}") from None
+    return size
 
 
 def upload_outputs(client: Client, folder: Path, say: Say, prefix: str = "") -> dict[str, Any]:
@@ -171,8 +135,13 @@ def upload_outputs(client: Client, folder: Path, say: Say, prefix: str = "") -> 
                 say(f"::airon progress name=outputs done={done} total={len(files)} unit=files")
 
     with ThreadPoolExecutor(WORKERS) as pool:
-        for future in as_completed([pool.submit(one, f) for f in files]):
-            future.result()
+        futures = [pool.submit(one, f) for f in files]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)  # the job fails: do not try the rest
+            raise
     say(f"::airon progress name=outputs done={len(files)} total={len(files)} unit=files")
     say(f"airon: outputs: {len(files)} files, {total / 1e9:.2f} GB uploaded")
     return {"files": len(files), "bytes": total}

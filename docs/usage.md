@@ -174,6 +174,11 @@ with open("part.jsonl", "w") as out:
 airon.output("part.jsonl")
 ```
 
+Results are kept by file name, so give every file its own. They are uploaded in the background; if
+one cannot be stored, the job fails and says which, instead of ending with results missing. For
+thousands of small files, a `type: run` job may as well write them to `$AIRON_OUTPUT`: they are
+uploaded when the command ends.
+
 When AWS has no machine of the type right now, the job waits (`queued`) and starts by itself once
 one is free, for up to `resources.wait` (default 6h). While a machine is up, `airon status` also
 prints its `ssh` command, for emergencies.

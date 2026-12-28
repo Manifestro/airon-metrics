@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.6.4] - 2026-12-28
+
+### Fixed
+
+- **A job could end well with results missing.** `airon.output()` uploaded one file after another,
+  waited an hour for the rest when the process ended, then dropped what was left without a word.
+  Now files go eight at a time, the wait lasts as long as uploads move, and what the process left
+  behind (it gave up, was killed, called `os._exit`, or was a forked worker) is uploaded by the
+  job's agent. When a result still does not reach Airon, the stage fails and says how many and why.
+- One lost connection, or a restart of the server, lost the file being uploaded. Uploads of
+  results and checkpoints are now tried again for ten minutes.
+- The number of files a `run` job reports counts those stored with `airon.output()` too.
+- A training process waits for its checkpoints as long as they move, not an hour at most.
+
+### Added
+
+- A `results` progress bar: how many files given to `airon.output()` are stored, of how many.
+- A warning when two results of different folders have the same name: the last one replaces the
+  others.
+
 ## [0.6.3] - 2026-12-04
 
 ### Changed
