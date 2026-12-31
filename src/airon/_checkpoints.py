@@ -196,15 +196,19 @@ def store(
     label: str | None = None,
     metrics: dict[str, Any] | None = None,
     moved: Callable[[], None] = lambda: None,
+    early: bool = False,
+    halt: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any]:
     """Upload one file through the links Airon gives. A lost connection or a restarting server is
-    waited out for PATIENCE seconds; a refusal is final. Raises NotStored."""
-    size = file.stat().st_size
+    waited out for PATIENCE seconds, or until `halt` says so; a refusal is final. `early`: a
+    result of a job that has not ended well (yet). Raises NotStored."""
+    flag = {"early": True} if early else {}
     first: float | None = None
     attempt = 0
     while True:
         try:
-            start = {"size": size, "step": step, "filename": filename, "kind": kind}
+            size = file.stat().st_size  # each time: it may have grown meanwhile
+            start = {"size": size, "step": step, "filename": filename, "kind": kind, **flag}
             plan = _asked(client.request("POST", "/v1/job/checkpoint/start", start, timeout=120))
             part_size = int(plan.get("part_size") or size or 1)
             etags = []
@@ -221,6 +225,7 @@ def store(
                 "step": step,
                 "label": "output" if kind == "output" else label,
                 "metrics": metrics or {},
+                **flag,
             }
             return _asked(client.request("POST", "/v1/job/checkpoint/finish", finish, timeout=300))
         except FileNotFoundError:
@@ -228,7 +233,7 @@ def store(
         except OSError as exc:  # the network, S3, or an answer worth asking for again
             now = time.monotonic()
             first = now if first is None else first
-            if now - first >= PATIENCE:
+            if now - first >= PATIENCE or halt():
                 raise NotStored(f"could not upload {filename}: {exc}") from None
             time.sleep(min(30, 2**attempt))
             attempt += 1

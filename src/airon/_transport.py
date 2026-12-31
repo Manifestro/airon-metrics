@@ -11,9 +11,10 @@ import json
 import platform
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 from . import _log
 from ._version import PROTOCOL, __version__
@@ -199,6 +200,26 @@ class Client:
 
     def finish_run(self, run_id: str, payload: dict[str, Any]) -> Result:
         return self.request("POST", f"/v1/runs/{run_id}/finish", payload)
+
+
+def patient(
+    client: Client,
+    path: str,
+    body: Any,
+    timeout: float,
+    patience: float,
+    halt: Callable[[], bool] = lambda: False,
+) -> Result:
+    """POST something that must not be lost to a restart of the server: tried again for `patience`
+    seconds while the answer is worth asking for again. Any other answer is returned at once."""
+    began = time.monotonic()
+    attempt = 0
+    while True:
+        result = client.request("POST", path, body, timeout=timeout)
+        if result.outcome != RETRY or halt() or time.monotonic() - began >= patience:
+            return result
+        time.sleep(min(15.0, result.retry_after or 2.0**attempt))
+        attempt += 1
 
 
 def _error_message(status: int, data: dict[str, Any] | None, headers: Any) -> str:

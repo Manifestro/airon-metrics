@@ -4,6 +4,7 @@ that prepares everything again."""
 
 from __future__ import annotations
 
+import gzip
 import json
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from airon import _io, _job
+from airon import _early, _io, _job
 from airon._transport import Client
 
 
@@ -33,6 +34,10 @@ class Airon:
         self.refused: set[str] = set()  # names Airon says no to
         self.stumbles = 0  # this many uploads answer 502 first, as behind a restart
         self.slow = 0.0  # seconds one upload takes
+        self.early: list[str] = []  # names stored before the job ended well
+        self.uploads: list[str] = []  # every name stored, each time
+        self.command = ""  # what the heartbeat answers
+        self.lose: dict[str, int] = {}  # path -> how many answers are lost after it was done
         self.at_once = self.most_at_once = 0
         self.lock = threading.Lock()
         fake = self
@@ -66,7 +71,11 @@ class Airon:
                 self._send(200, b"", {"ETag": f'"e{number}"'})
 
             def do_POST(self) -> None:  # noqa: N802
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                assert len(raw) < 1024 * 1024
+                if self.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                body = json.loads(raw or b"{}")
                 answer: dict[str, Any] = {}
                 if self.path == "/v1/job/stage":
                     fake.stages.append((body["stage"], body["state"], body))
@@ -104,9 +113,18 @@ class Airon:
                 elif self.path == "/v1/job/checkpoint/finish":
                     parts = fake.parts.pop(body["key"], {})
                     fake.stored[body["key"]] = b"".join(parts[n] for n in sorted(parts))
+                    fake.uploads.append(body["key"])
+                    if body.get("early"):
+                        fake.early.append(body["key"])
                     answer = {"uri": f"s3://store/{body['key']}"}
                 elif self.path == "/v1/job/check":
                     answer = {"ok": True, "problems": [], "warnings": []}
+                elif self.path == "/v1/job/heartbeat" and fake.command:
+                    answer = {"commands": [{"action": fake.command}]}
+                if fake.lose.get(self.path, 0) > 0:
+                    fake.lose[self.path] -= 1
+                    self._send(502, b"restarting")
+                    return
                 self._send(200, json.dumps(answer).encode(), {"Content-Type": "application/json"})
 
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -208,7 +226,9 @@ def test_an_input_path_cannot_leave_its_folder(airon: Airon, tmp_path: Path) -> 
         _io.fetch_inputs(Client(airon.url, "job-key"), tmp_path / "inputs", lambda _: None)
 
 
-def test_a_failed_run_uploads_nothing(airon: Airon, tmp_path: Path) -> None:
+def test_a_server_that_cannot_keep_early_results_gets_none_after_a_failure(
+    airon: Airon, tmp_path: Path
+) -> None:
     root = tmp_path / "work"
     root.mkdir()
     made = make(airon, root, {"run": 'echo x > "$AIRON_OUTPUT/x"; exit 3'}, type="run")
@@ -438,3 +458,191 @@ def test_an_sdk_from_before_the_outbox_is_given_time(airon: Airon, tmp_path: Pat
     assert float(made.environment("run")["AIRON_CHECKPOINT_WAIT"]) >= 48 * 3600
     made = make(airon, tmp_path, {}, type="run", env={"AIRON_CHECKPOINT_WAIT": "60"})
     assert made.environment("run")["AIRON_CHECKPOINT_WAIT"] == "60"  # their choice stays
+
+
+# --- results while the command works, and after a stop or a failure -------------------------------
+
+
+@pytest.fixture
+def quick(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_early, "SCAN", 0.05)
+    monkeypatch.setattr(_early, "QUIET", 0.15)
+    monkeypatch.setattr(_early, "AGAIN", 0.2)
+
+
+def early_job(fake: Airon, root: Path, body: str, **spec: Any) -> _job.Runner:
+    root.mkdir(exist_ok=True)
+    script = f"import os, sys, time\nfrom pathlib import Path\nout = Path(os.environ['AIRON_OUTPUT'])\n{body}"
+    (root / "work.py").write_text(script)
+    made = make(fake, root, {"run": f"{sys.executable} work.py"}, type="run", **spec)
+    made.early = True
+    return made
+
+
+def wait_for(what: Any, seconds: float = 10.0) -> None:
+    until = time.monotonic() + seconds
+    while not what():
+        assert time.monotonic() < until, "it never happened"
+        time.sleep(0.02)
+
+
+def test_the_server_says_whether_it_takes_early_results(airon: Airon, tmp_path: Path) -> None:
+    job = {"job": "X-1/1", "token": "k", "spec": {"type": "run", "stages": {}}}
+    client = Client(airon.url, "k")
+    assert _job.Runner(client, job, tmp_path, airon.url).early is False
+    job["early_outputs"] = True
+    assert _job.Runner(client, job, tmp_path, airon.url).early is True
+
+
+def test_a_finished_file_is_stored_while_the_command_works(
+    airon: Airon, tmp_path: Path, quick: None
+) -> None:
+    body = """
+(out / "a").mkdir()
+(out / "a" / "one.wav").write_bytes(b"1" * 3000)
+(out / "half.tmp").write_text("x")
+while not Path("go").exists():
+    time.sleep(0.02)
+(out / "half.tmp").rename(out / "two.bin")
+"""
+    root = tmp_path / "repo"
+    made = early_job(airon, root, body)
+    codes: list[int] = []
+    # The signal handlers need the main thread; the stages do not.
+    made.ship.start()
+    work = threading.Thread(target=lambda: codes.append(made._stages(None)))
+    work.start()
+    wait_for(lambda: "a/one.wav" in airon.stored)
+    assert "run" in [s for s, _ in airon.states()] and ("run", "passed") not in airon.states()
+    time.sleep(0.4)
+    assert list(airon.stored) == ["a/one.wav"]  # a name that says unfinished waits
+    (root / "go").write_text("")
+    work.join(20)
+    assert codes == [0]
+    assert airon.stored == {"a/one.wav": b"1" * 3000, "two.bin": b"x"}
+    assert airon.uploads.count("a/one.wav") == 1  # not sent again at the end
+    detail = outcome(airon)["detail"]
+    assert detail == {"outputs": {"files": 2, "bytes": 3001}, "early": 1}
+
+
+def test_what_changes_after_it_was_stored_ends_as_the_last_version(
+    airon: Airon, tmp_path: Path, quick: None
+) -> None:
+    body = """
+(out / "best.bin").write_text("first")
+with (out / "rows.jsonl").open("w") as rows:
+    for n in range(40):
+        print(n, file=rows, flush=True)
+        time.sleep(0.03)
+(out / "best.bin").write_text("later")
+"""
+    assert early_job(airon, tmp_path / "repo", body).run() == 0
+    assert airon.stored["best.bin"] == b"later"
+    assert airon.stored["rows.jsonl"].split() == [str(n).encode() for n in range(40)]
+    # Lines are readable while they are written, but not sent at every look.
+    assert 1 <= airon.early.count("rows.jsonl") <= 10
+
+
+def test_a_dataset_gets_the_whole_result_at_the_end_only(
+    airon: Airon, tmp_path: Path, quick: None
+) -> None:
+    body = """
+(out / "chunk.bin").write_text("c")
+(out / "kept.bin").write_text("k")
+time.sleep(0.8)
+(out / "chunk.bin").unlink()
+"""
+    made = early_job(airon, tmp_path / "repo", body, result={"dataset": "new-set"})
+    assert made.run() == 0
+    assert sorted(airon.early) == ["chunk.bin", "kept.bin"]  # kept apart by Airon
+    final = airon.uploads[len(airon.early) :]
+    assert final == ["kept.bin"]  # sent again for the dataset; what the script deleted is not
+    assert outcome(airon)["detail"] == {"outputs": {"files": 1, "bytes": 1}, "early": 2}
+
+
+def test_a_failed_command_keeps_what_it_wrote(airon: Airon, tmp_path: Path) -> None:
+    airon.refused = {"no.bin"}
+    body = """
+(out / "a.json").write_text("{}")
+(out / "no.bin").write_text("n")
+sys.exit(3)
+"""
+    assert early_job(airon, tmp_path / "repo", body).run() == 1
+    last = outcome(airon)
+    assert last["state"] == "failed" and last["exit_code"] == 3
+    assert "exit code 3" in last["reason"]  # its own reason, not the upload's
+    assert last["detail"]["outputs"] == {"files": 1, "bytes": 2, "missing": 1}
+    assert airon.stored == {"a.json": b"{}"} and airon.early == ["a.json"]
+
+
+def test_a_stop_saves_what_is_there_then_says_so(airon: Airon, tmp_path: Path) -> None:
+    airon.slow = 0.05
+    body = """
+import airon
+Path("given.txt").write_text("g")
+airon.output("given.txt")
+for n in range(30):
+    (out / f"{n}.txt").write_text(str(n))
+Path("ready").write_text("")
+time.sleep(60)
+"""
+    root = tmp_path / "repo"
+    made = early_job(airon, root, body)
+
+    def ask() -> None:
+        wait_for(lambda: (root / "ready").exists())
+        airon.command = "stop"
+
+    threading.Thread(target=ask).start()
+    began = time.monotonic()
+    assert made.run() == 130 and time.monotonic() - began < 20
+    assert len(airon.stored) == 31 and airon.stored["given.txt"] == b"g"
+    last = airon.stages[-1][2]
+    assert last["state"] == "killed" and last["reason"] == "stopped from Airon"
+    assert last["detail"]["outputs"]["files"] == 30
+
+
+def test_a_stop_does_not_wait_longer_than_the_machine_lives(
+    airon: Airon, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_job, "SAVE_STOPPED", 0.6)
+    airon.slow = 0.2
+    root = tmp_path / "repo"
+    made = early_job(
+        airon,
+        root,
+        "for n in range(200):\n    (out / f'{n}.bin').write_text('x')\n"
+        "Path('ready').write_text('')\ntime.sleep(60)",
+    )
+
+    def ask() -> None:
+        wait_for(lambda: (root / "ready").exists())
+        made.stop("stopped from Airon", save=_job.SAVE_STOPPED)
+
+    threading.Thread(target=ask).start()
+    began = time.monotonic()
+    assert made.run() == 130 and time.monotonic() - began < 10
+    sent = airon.stages[-1][2]["detail"]["outputs"]
+    assert 0 < sent["files"] < 200 and sent["files"] + sent["missing"] == 200
+    assert any("were not saved" in line for line in made.said)  # type: ignore[attr-defined]
+
+
+def test_no_report_or_line_is_lost_to_a_restart(airon: Airon, tmp_path: Path) -> None:
+    """Airon did what it was asked, or did not, and the answer was lost."""
+    airon.lose = {"/v1/job/stage": 2, "/v1/job/check": 1, "/v1/job/inputs": 1, "/v1/job/logs": 1}
+    airon.inputs = {"data/a.wav": b"aaaa"}
+    root = tmp_path / "repo"
+    root.mkdir()
+    made = make(airon, root, {"run": "echo hello"}, type="run", sources={"data": "set"})
+    assert made.run() == 0
+    assert airon.states()[-1] == ("finish", "passed") and ("run", "passed") in airon.states()
+    assert "hello" in [line["text"] for line in airon.lines]
+
+
+def test_long_lines_go_in_requests_the_server_takes(airon: Airon) -> None:
+    ship = _job.LogShipper(Client(airon.url, "k"))
+    for n in range(200):
+        ship.add("stdout", f"{n} " + "ы" * 30_000)
+    ship.flush()
+    assert [int(line["text"].split()[0]) for line in airon.lines] == list(range(200))
+    assert all(len(line["text"]) == _job.LOG_LINE for line in airon.lines)

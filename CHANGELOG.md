@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.6.7] - 2026-12-31
+
+### Added
+
+- **Results of a `run` job are stored while it works.** A file in `$AIRON_OUTPUT` is uploaded about
+  a minute after it stopped changing; a file of lines that keeps growing (jsonl, csv, log, md) every
+  five minutes. Before, everything waited for the end of the command. Needs a server that says it
+  takes early results; with another one nothing changes.
+- **A stopped or failed job keeps what it had written.** The rest of `$AIRON_OUTPUT` and the files
+  given to `airon.output()` are uploaded before the machine goes, and the stage says how many.
+- When the result is a dataset, early files are kept apart and the dataset gets the whole result
+  at the end.
+
+### Fixed
+
+- A restart of the server at the wrong second lost the report that a stage had ended, and the job
+  stayed "running"; it could also fail the check, the dry run or the download of the inputs. These
+  requests are now repeated for ten minutes.
+- Console lines sent during a restart were lost, and so was a batch of very long lines.
+- A console line is kept up to 20,000 characters, so a record printed as JSON stays whole.
+
 ## [0.6.6] - 2026-12-28
 
 ### Changed

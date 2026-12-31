@@ -137,7 +137,7 @@ RUN_TEMPLATE = """\
 #   $AIRON_MODELS    the best checkpoint of each experiment in `inputs.models`, in a folder each
 #                    ($AIRON_MODELS/DY-40/...)
 #   $AIRON_OUTPUT    an empty folder: write the results there; every file is uploaded, with its
-#                    path, when the command ends without an error
+#                    path, soon after it stopped changing; a stop or a failure loses none
 #   $AIRON_SHARD, $AIRON_SHARDS   this machine's number and how many there are
 #
 # PROGRESS: a tqdm bar is read by itself; otherwise

@@ -5,8 +5,8 @@ starts, from links Airon gives page by page: the script finds them in `$AIRON_DA
 `$AIRON_MODELS` and never deals with S3. On a split job each shard is given only its own part of
 the data.
 
-Outputs are whatever the `run` command leaves in `$AIRON_OUTPUT`. Every file is uploaded, keeping
-its path inside the folder, into the store of the machine's region; Airon turns them into the
+Outputs are whatever the `run` command leaves in `$AIRON_OUTPUT`. Every file is uploaded, finished
+ones already while the command works (see _early.py) and the rest after it, keeping its path inside the folder, into the store of the machine's region; Airon turns them into the
 job's result (a dataset in the catalogue, when airon.yaml asks for one).
 """
 
@@ -21,8 +21,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 
-from ._checkpoints import NotStored, store
-from ._transport import Client
+from . import _early
+from ._checkpoints import PATIENCE, NotStored, store
+from ._transport import Client, patient
 
 WORKERS = 8
 RETRIES = 5
@@ -73,7 +74,7 @@ def fetch_inputs(client: Client, folder: Path, say: Say) -> dict[str, Any]:
     started = time.monotonic()
     last_said = 0.0
     while True:
-        page = client.request("POST", "/v1/job/inputs", {"cursor": cursor}, timeout=120)
+        page = patient(client, "/v1/job/inputs", {"cursor": cursor}, 120, PATIENCE)
         if not page.ok:
             raise TransferFailed(f"Airon did not list the inputs: {page.message}")
         data = page.data or {}
@@ -103,30 +104,63 @@ def fetch_inputs(client: Client, folder: Path, say: Say) -> dict[str, Any]:
     return {"files": count, "bytes": total}
 
 
-def _upload_one(client: Client, folder: Path, file: Path, prefix: str = "") -> int:
+def _upload_one(
+    client: Client,
+    folder: Path,
+    file: Path,
+    prefix: str = "",
+    early: bool = False,
+    halt: Callable[[], bool] = lambda: False,
+) -> int:
     relative = prefix + file.relative_to(folder).as_posix()
-    size = file.stat().st_size
     try:
-        store(client, file, relative, kind="output", step=0)
+        size = file.stat().st_size
+        store(client, file, relative, kind="output", step=0, early=early, halt=halt)
     except (NotStored, OSError) as exc:
         raise TransferFailed(f"could not upload {relative}: {exc}") from None
     return size
 
 
-def upload_outputs(client: Client, folder: Path, say: Say, prefix: str = "") -> dict[str, Any]:
+def upload_outputs(
+    client: Client,
+    folder: Path,
+    say: Say,
+    prefix: str = "",
+    sent: dict[str, _early.Signature] | None = None,
+    early: bool = False,
+    halt: Callable[[], bool] = lambda: False,
+) -> dict[str, Any]:
     """Upload every file under `folder`, several at a time, each at `prefix` + its path inside.
-    Returns how many and how big."""
-    files = sorted(p for p in folder.rglob("*") if p.is_file() and not p.is_symlink())
+    Those in `sent` that have not changed since are stored already. Returns how many files are
+    stored and how big they are.
+
+    With `early` the job did not end well: what can be saved is, and a file that cannot does not
+    stop the others. `halt` says when to give up; what was not uploaded is counted in `missing`."""
+    files = _early.files_in(folder)
     if not files:
         return {"files": 0, "bytes": 0}
-    total = 0
-    done = 0
+    total = done = missing = 0
     lock = threading.Lock()
     last_said = [0.0]
 
     def one(file: Path) -> None:
-        nonlocal total, done
-        size = _upload_one(client, folder, file, prefix)
+        nonlocal total, done, missing
+        known = (sent or {}).get(file.relative_to(folder).as_posix())
+        try:
+            if known is not None and _early.signature(file) == known:
+                size = known[0]
+            elif halt():
+                raise TransferFailed("no time left")
+            else:
+                size = _upload_one(client, folder, file, prefix, early, halt)
+        except (TransferFailed, OSError) as exc:
+            if not early and not halt():
+                raise
+            with lock:
+                missing += 1
+                if missing == 1:
+                    say(f"airon: {file.name} was not saved: {exc}")
+            return
         with lock:
             total += size
             done += 1
@@ -142,9 +176,9 @@ def upload_outputs(client: Client, folder: Path, say: Say, prefix: str = "") -> 
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)  # the job fails: do not try the rest
             raise
-    say(f"::airon progress name=outputs done={len(files)} total={len(files)} unit=files")
-    say(f"airon: outputs: {len(files)} files, {total / 1e9:.2f} GB uploaded")
-    return {"files": len(files), "bytes": total}
+    say(f"::airon progress name=outputs done={done} total={len(files)} unit=files")
+    say(f"airon: outputs: {done} files, {total / 1e9:.2f} GB stored")
+    return {"files": done, "bytes": total, **({"missing": missing} if missing else {})}
 
 
 def setup_command(root: Path) -> str | None:

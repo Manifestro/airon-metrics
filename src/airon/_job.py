@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import platform
 import re
@@ -22,9 +23,11 @@ from pathlib import Path
 from typing import IO, Any, Callable
 
 from . import _io, _log
+from ._checkpoints import PATIENCE
+from ._early import Saver
 from ._outbox import Outbox, deliver
 from ._system import GpuReader, HostReader
-from ._transport import Client, Result
+from ._transport import RETRY, Client, Result, patient
 
 # `run` is the work of a job that does not train (airon.yaml `type: run`): download, process,
 # transcribe, compare models. A job has `train` or `run`, never both.
@@ -47,6 +50,15 @@ LOG_BATCH = 500
 # A progress bar redrawn in place goes to Airon at most this often.
 REDRAW_EVERY = 5.0
 STOP_GRACE = 30.0
+# Console lines in one request: under the megabyte a request may have. Airon keeps this much of
+# one line.
+LOG_BYTES = 500_000
+LOG_LINE = 20_000
+# How long results may still be uploaded after a stop from Airon (it switches the machine off five
+# minutes later), after a signal on this machine, and after a failure.
+SAVE_STOPPED = 10 * 60.0
+SAVE_INTERRUPTED = 60.0
+SAVE_FAILED = 30 * 60.0
 
 Say = Callable[[str], None]
 
@@ -119,6 +131,7 @@ class LogShipper:
         self._client = client
         self._lines: list[dict[str, Any]] = []
         self._lock = threading.Lock()
+        self._sending = threading.Lock()  # one flush at a time, so lines keep their order
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="airon-job-logs", daemon=True)
@@ -136,7 +149,7 @@ class LogShipper:
         self.last_output = time.time()
         if stream == "stderr" and text.strip() and not redraw and not text.startswith("::airon "):
             self.last_error = text.strip()[:500]
-        line: dict[str, Any] = {"t": self.last_output, "stream": stream, "text": text}
+        line: dict[str, Any] = {"t": self.last_output, "stream": stream, "text": text[:LOG_LINE]}
         if self.stage:
             line["stage"] = self.stage
         if redraw:
@@ -158,13 +171,31 @@ class LogShipper:
         self._redrawn[stream] = now
         self.add(stream, text, redraw=True)
 
+    def _batch(self) -> list[dict[str, Any]]:
+        """The next lines to send: LOG_BATCH of them and LOG_BYTES at most."""
+        with self._lock:
+            size = count = 0
+            for line in self._lines[:LOG_BATCH]:
+                size += len(json.dumps(line["text"])) + 100
+                if count and size > LOG_BYTES:
+                    break
+                count += 1
+            batch, self._lines = self._lines[:count], self._lines[count:]
+            return batch
+
     def flush(self) -> None:
+        with self._sending:
+            self._flush()
+
+    def _flush(self) -> None:
         while True:
-            with self._lock:
-                batch, self._lines = self._lines[:LOG_BATCH], self._lines[LOG_BATCH:]
+            batch = self._batch()
             if not batch:
                 return
             result = self._client.request("POST", "/v1/job/logs", {"lines": batch}, timeout=15)
+            if result.outcome == RETRY:  # Airon restarts or the network is away: keep them
+                with self._lock:
+                    self._lines = batch + self._lines
             if not result.ok:
                 _log.warn_once("job-logs", f"could not send console lines: {_plain(result)}")
                 return
@@ -242,6 +273,10 @@ class Runner:
         self.child: subprocess.Popen[bytes] | None = None
         self.stopping = threading.Event()
         self.stop_why = ""
+        self.save_until = 0.0  # after a stop: when to give up on uploads
+        # The server takes results before the command is over, and gives a stopped job's machine
+        # time to send them.
+        self.early = job.get("early_outputs") is True and self.kind == "run"
         self.stage: str | None = None
         self._beat = threading.Thread(target=self._heartbeat, name="airon-job-beat", daemon=True)
         self._done = threading.Event()
@@ -270,8 +305,12 @@ class Runner:
 
     # -- talking to Airon --
 
+    def _late(self) -> bool:
+        """The job was stopped and its time to save results is over."""
+        return self.stopping.is_set() and time.monotonic() >= self.save_until
+
     def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        result = self.client.request("POST", path, body, timeout=30)
+        result = patient(self.client, path, body, 30, PATIENCE, self.stopping.is_set)
         if not result.ok:
             raise JobFailed(f"Airon refused {path}: {_plain(result)}")
         return result.data or {}
@@ -279,7 +318,8 @@ class Runner:
     def report(self, stage: str, state: str, **extra: Any) -> None:
         self.ship.flush()  # the lines that explain a failure arrive before the failure
         body = {"stage": stage, "state": state, **{k: v for k, v in extra.items() if v is not None}}
-        result = self.client.request("POST", "/v1/job/stage", body, timeout=30)
+        # A report lost to a restart of Airon would leave the job running for ever.
+        result = patient(self.client, "/v1/job/stage", body, 30, PATIENCE, self._late)
         if not result.ok and result.status not in (401, 409):
             _log.warn_once(f"stage-{stage}", f"could not report {stage} {state}: {_plain(result)}")
 
@@ -318,7 +358,7 @@ class Runner:
                 continue
             if result.status == 401 and not self._done.is_set():
                 # The key was revoked: the job was ended elsewhere.
-                self.stop("the job was ended in Airon")
+                self.stop("the job was ended in Airon", save=0)  # nothing can be sent any more
                 continue
             for command in (result.data or {}).get("commands") or []:
                 if command.get("action") == "stop":
@@ -326,10 +366,14 @@ class Runner:
 
     # -- processes --
 
-    def stop(self, why: str) -> None:
+    def stop(self, why: str, save: float = SAVE_STOPPED) -> None:
+        """End the job. `save`: how many seconds its results may still be uploaded for."""
         if self.stopping.is_set():
+            if save == 0:
+                self.save_until = 0.0
             return
         self.stop_why = why
+        self.save_until = time.monotonic() + save if save else 0.0
         self.stopping.set()
         self.say(f"airon: stopping ({why})")
         child = self.child
@@ -441,11 +485,13 @@ class Runner:
             for pump in pumps:
                 pump.join(timeout=5)
             self.child = None
-            if outbox is not None and not self.stopping.is_set():
-                missing = deliver(self.client, outbox, self._emit, self.stopping.is_set)
-                if missing and not self.stopping.is_set():
+            if outbox is not None and not self._late():
+                missing = deliver(self.client, outbox, self._emit, self._late)
+                if missing:
                     self._emit(f"airon: {missing}")
-                    if code == 0:  # a command that failed by itself keeps its own reason
+                    if (
+                        code == 0 and not self.stopping.is_set()
+                    ):  # a command that failed by itself keeps its own reason
                         self.undelivered, code = missing, 1
         finally:
             ended.set()
@@ -491,8 +537,10 @@ class Runner:
         previous = {
             sig: signal.signal(
                 sig,
+                # Asked a second time: end now, without waiting for the uploads.
                 lambda signum, _: self.stop(
-                    f"interrupted on this machine ({signal.Signals(signum).name})"
+                    f"interrupted on this machine ({signal.Signals(signum).name})",
+                    save=0 if self.stopping.is_set() else SAVE_INTERRUPTED,
                 ),
             )
             for sig in (signal.SIGINT, signal.SIGTERM)
@@ -604,36 +652,86 @@ class Runner:
         return True
 
     def _run(self, command: str) -> bool:
-        """The work of a `type: run` job, then its results uploaded from $AIRON_OUTPUT."""
+        """The work of a `type: run` job, its results uploaded from $AIRON_OUTPUT: finished files
+        while the command works, the rest after it. When it fails or is stopped, what it had
+        written is kept too."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        code = self.execute("run", command)
-        if code != 0 or self.stopping.is_set():
-            return self._ended("run", code)
+        saver = Saver(self.client, self.output_dir) if self.early else None
+        if saver is not None:
+            saver.start()
         try:
-            sent = _io.upload_outputs(self.client, self.output_dir, self._emit)
+            code = self.execute("run", command)
+        finally:
+            if saver is not None:
+                left = self.save_until - time.monotonic() if self.stopping.is_set() else None
+                saver.close(max(0.0, left) if left is not None else None)
+        stored = dict(saver.sent) if saver is not None else {}
+        if code != 0 or self.stopping.is_set():
+            return self._ended("run", code, detail=self._saved(stored))
+        # A dataset gets the whole result now, and none of it before.
+        whole = bool((self.spec.get("result") or {}).get("dataset"))
+        try:
+            sent = _io.upload_outputs(
+                self.client,
+                self.output_dir,
+                self._emit,
+                sent=None if whole else stored,
+                halt=self.stopping.is_set,
+            )
         except _io.TransferFailed as exc:
-            return self._ended("run", 1, f"the results could not be uploaded: {exc}")
+            why = f"the results could not be uploaded: {exc}"
+            return self._ended("run", 1, why, detail=self._saved(stored))
         if self.stopping.is_set():
-            return self._ended("run", 0)
+            return self._ended("run", 0, detail=self._saved(stored))
         # The results are both: what was left in the folder and what airon.output() stored.
         for name, row in Outbox(self.outbox_dir).stored().items():
             if not (self.output_dir / name).is_file():
                 sent["files"] += 1
                 sent["bytes"] += int(row.get("bytes") or 0)
-        self.report("run", "passed", exit_code=0, detail={"outputs": sent})
+        early = {"early": len(stored)} if stored else {}
+        self.report("run", "passed", exit_code=0, detail={"outputs": sent, **early})
         return True
 
-    def _ended(self, stage: str, code: int, reason: str | None = None) -> bool:
+    def _saved(self, stored: dict[str, Any]) -> dict[str, Any] | None:
+        """After a stop or a failure: upload what the command had written and is not stored yet,
+        as far as time allows. Returns what the stage's report says about it."""
+        if not self.early or self._late():
+            return {"outputs": {"files": len(stored)}} if stored else None
+        until = time.monotonic() + SAVE_FAILED
+        try:
+            sent = _io.upload_outputs(
+                self.client,
+                self.output_dir,
+                self._emit,
+                sent=stored,
+                early=True,
+                halt=lambda: self._late() or time.monotonic() >= until,
+            )
+        except Exception as exc:  # the job's own end matters more
+            self.say(f"airon: the results could not be saved: {exc}")
+            return None
+        if sent.get("missing"):
+            self._emit(f"airon: {sent['missing']} result file(s) were not saved")
+        return {"outputs": sent} if sent["files"] or sent.get("missing") else None
+
+    def _ended(
+        self,
+        stage: str,
+        code: int,
+        reason: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> bool:
         if self.stopping.is_set():
             # Why it stopped, so a stop nobody asked for in Airon can be traced.
-            self.report(stage, "killed", exit_code=code, reason=self.stop_why or "stopped")
+            why = self.stop_why or "stopped"
+            self.report(stage, "killed", exit_code=code, reason=why, detail=detail)
             return False
         if code != 0:
             why = self.undelivered or reason or _exit_reason(code)
             if not self.undelivered and self.ship.last_error and self.ship.last_error not in why:
                 why = f"{why}; {self.ship.last_error}"
             self.say(f"airon: {stage} failed: {why}")
-            self.report(stage, "failed", exit_code=code, reason=why)
+            self.report(stage, "failed", exit_code=code, reason=why, detail=detail)
             return False
         self.report(stage, "passed", exit_code=0)
         return True

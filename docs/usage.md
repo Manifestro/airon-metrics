@@ -184,8 +184,10 @@ airon.output("part.jsonl")
 
 Results are kept by file name, so give every file its own. They are uploaded in the background; if
 one cannot be stored, the job fails and says which, instead of ending with results missing. For
-thousands of small files, a `type: run` job may as well write them to `$AIRON_OUTPUT`: they are
-uploaded when the command ends.
+thousands of small files, a `type: run` job may as well write them to `$AIRON_OUTPUT`: each is
+uploaded about a minute after it stopped changing (a growing jsonl, csv, log or md every five
+minutes), and the rest when the command ends, fails or is stopped. Name a file you have not
+finished `.tmp`, and rename it when it is whole.
 
 When AWS has no machine of the type right now, the job waits (`queued`) and starts by itself once
 one is free, for up to `resources.wait` (default 6h). While a machine is up, `airon status` also
